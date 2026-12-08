@@ -1,6 +1,6 @@
 [package]
 name = "viswright"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Viswright - a clean-room diagramming application in Rust"
 license = "MIT"

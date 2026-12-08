@@ -135,6 +135,7 @@ pub struct App {
     pub allow_close: bool,
     pub scroll_to_selection: bool,
     pub edit_focus: bool,
+    pub pending_link: Option<String>,
     pub canvas_rect: egui::Rect,
 }
 
@@ -233,6 +234,7 @@ impl App {
             allow_close: false,
             scroll_to_selection: false,
             edit_focus: false,
+            pending_link: None,
             canvas_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0)),
         };
         app.apply_visuals(&cc.egui_ctx);
@@ -349,8 +351,8 @@ impl App {
 
     pub fn open_path(&mut self, p: PathBuf) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let res: Result<Document, String> = match std::fs::read(&p) {
-            Err(e) => Err(e.to_string()),
+        let res: Result<Document, String> = match read_limited(&p) {
+            Err(e) => Err(e),
             Ok(bytes) => {
                 if ext == NATIVE_EXT || ext == "json" {
                     Document::from_json(&String::from_utf8_lossy(&bytes))
@@ -460,8 +462,12 @@ impl App {
     pub fn print(&mut self) {
         match export::document_pdf(&self.doc) {
             Ok(b) => {
-                let p = std::env::temp_dir().join(format!("viswright-print-{}.pdf", std::process::id()));
-                if std::fs::write(&p, b).is_ok() {
+                // Unpredictable name, created exclusively, so another local user
+                // cannot pre-plant a file or symlink at that path.
+                let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) ^ ((std::process::id() as u128) << 64);
+                let p = std::env::temp_dir().join(format!("viswright-print-{nonce:x}.pdf"));
+                let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).and_then(|mut f| std::io::Write::write_all(&mut f, &b));
+                if written.is_ok() {
                     open_with_system(&p);
                     self.set_status("Opened a print-ready PDF in your default viewer");
                 }
@@ -481,7 +487,7 @@ impl App {
                 }
             }
         }
-        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let q = |s: &str| csv_cell(s);
         let mut out = String::from("Page,Shape ID,Type,Text");
         for l in &labels {
             out.push(',');
@@ -511,7 +517,7 @@ impl App {
             let mut added = 0;
             for p in files {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Stencil".into());
-                let res = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| vsdx::import_stencil(b, &name));
+                let res = read_limited(&p).and_then(|b| vsdx::import_stencil(b, &name));
                 match res {
                     Ok(st) => {
                         added += st.masters.len();
@@ -531,7 +537,7 @@ impl App {
 
     pub fn import_csv(&mut self, org: bool) {
         if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv", "txt", "tsv"]).pick_file() {
-            let Ok(text) = std::fs::read_to_string(&p) else { return };
+            let Ok(text) = read_limited(&p).map(|b| String::from_utf8_lossy(&b).into_owned()) else { return };
             self.push_undo();
             let page = self.page;
             let r = if org { layout::org_chart_from_csv(&mut self.doc, page, &text) } else { layout::flowchart_from_csv(&mut self.doc, page, &text) };
@@ -551,8 +557,12 @@ impl App {
     pub fn insert_image_dialog(&mut self, at: P) {
         if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp"]).pick_file() {
             let Ok(bytes) = std::fs::read(&p) else { return };
-            let Ok(img) = image::load_from_memory(&bytes) else {
-                self.set_status("That image could not be read");
+            if bytes.len() > 50 << 20 {
+                self.set_status("That image is too large (over 50 MB)");
+                return;
+            }
+            let Some(img) = decode_image_limited(&bytes, 20_000) else {
+                self.set_status("That image could not be read, or is too large");
                 return;
             };
             // Store PNG/JPEG as-is; convert anything else to PNG.
@@ -1056,6 +1066,62 @@ impl App {
         self.doc.pages.swap(self.page, to as usize);
         self.page = to as usize;
     }
+}
+
+/// Only web and email links may be opened from a drawing. Anything else (file paths,
+/// UNC shares, custom protocol handlers) could launch programs on this computer.
+pub fn safe_link(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 2048 || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = u.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let host = &u[u.find("://").unwrap() + 3..];
+        if host.is_empty() || host.starts_with('/') || host.starts_with('\\') {
+            return None;
+        }
+        return Some(u.to_string());
+    }
+    if let Some(addr) = lower.strip_prefix("mailto:") {
+        return if addr.contains('@') { Some(u.to_string()) } else { None };
+    }
+    if lower.starts_with("www.") && !lower.contains(':') {
+        return Some(format!("https://{u}"));
+    }
+    None
+}
+
+/// Decode an image with hard limits on dimensions and memory, and scale it down
+/// for on-screen use if it is very large.
+pub fn decode_image_limited(bytes: &[u8], max_side: u32) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(256 << 20);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    if img.width() > max_side || img.height() > max_side {
+        Some(img.thumbnail(max_side, max_side))
+    } else {
+        Some(img)
+    }
+}
+
+/// Neutralise spreadsheet formulas in exported CSV cells (CSV injection).
+pub fn csv_cell(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Read a file, refusing anything larger than the import limit before loading it.
+pub fn read_limited(p: &std::path::Path) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(p).map_err(|e| e.to_string())?.len();
+    if len as usize > vsdx::MAX_FILE {
+        return Err("This file is too large to open (over 256 MB).".into());
+    }
+    std::fs::read(p).map_err(|e| e.to_string())
 }
 
 pub fn open_with_system(p: &std::path::Path) {

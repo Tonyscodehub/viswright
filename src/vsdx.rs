@@ -64,6 +64,7 @@ pub fn parse_xml(src: &str) -> Result<El, String> {
     let mut r = quick_xml::Reader::from_str(src);
     r.config_mut().trim_text(false);
     let mut stack: Vec<El> = vec![El { name: "#root".into(), ..Default::default() }];
+    const MAX_DEPTH: usize = 256;
     let mk = |e: &quick_xml::events::BytesStart| -> El {
         let mut el = El { name: local(e.name().as_ref()), ..Default::default() };
         for a in e.attributes().flatten() {
@@ -83,7 +84,14 @@ pub fn parse_xml(src: &str) -> Result<El, String> {
     };
     loop {
         match r.read_event().map_err(|e| format!("XML error: {e}"))? {
-            Event::Start(e) => stack.push(mk(&e)),
+            Event::Start(e) => {
+                if stack.len() > MAX_DEPTH {
+                    // Unwind iteratively so dropping the partial tree cannot overflow either.
+                    drop_iteratively(stack);
+                    return Err("The file is too deeply nested to be a valid drawing.".into());
+                }
+                stack.push(mk(&e))
+            }
             Event::Empty(e) => {
                 let el = mk(&e);
                 stack.last_mut().unwrap().children.push(Node::El(el));
@@ -121,24 +129,56 @@ pub fn parse_xml(src: &str) -> Result<El, String> {
     first.ok_or_else(|| "Empty XML".to_string())
 }
 
+fn drop_iteratively(stack: Vec<El>) {
+    let mut work: Vec<El> = stack;
+    while let Some(mut e) = work.pop() {
+        for c in e.children.drain(..) {
+            if let Node::El(child) = c {
+                work.push(child);
+            }
+        }
+    }
+}
+
 // ======================================================================
 // Package access
 // ======================================================================
 
 struct Pkg {
     zip: zip::ZipArchive<Cursor<Vec<u8>>>,
+    /// Total bytes decompressed so far, to stop zip bombs.
+    used: u64,
 }
+
+/// Largest file we will open, largest single part, and total decompressed budget.
+pub const MAX_FILE: usize = 256 << 20;
+const MAX_PART: u64 = 64 << 20;
+const MAX_TOTAL: u64 = 512 << 20;
+const MAX_ENTRIES: usize = 20_000;
 
 impl Pkg {
     fn open(bytes: Vec<u8>) -> Result<Pkg, String> {
+        if bytes.len() > MAX_FILE {
+            return Err("This file is too large to open (over 256 MB).".into());
+        }
         let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "This is not a Visio Open XML file (VSDX/VSSX). Older binary .vsd/.vss files must be re-saved as .vsdx/.vssx in Visio first.".to_string())?;
-        Ok(Pkg { zip })
+        if zip.len() > MAX_ENTRIES {
+            return Err("This file contains too many parts to be a valid drawing.".into());
+        }
+        Ok(Pkg { zip, used: 0 })
     }
     fn bytes(&mut self, path: &str) -> Option<Vec<u8>> {
         let path = path.trim_start_matches('/');
-        let mut f = self.zip.by_name(path).ok()?;
+        let f = self.zip.by_name(path).ok()?;
+        let budget = MAX_PART.min(MAX_TOTAL.saturating_sub(self.used));
+        // Read at most budget+1 bytes; anything larger is refused rather than inflated.
         let mut v = Vec::new();
-        f.read_to_end(&mut v).ok()?;
+        f.take(budget + 1).read_to_end(&mut v).ok()?;
+        if v.len() as u64 > budget {
+            self.used = MAX_TOTAL;
+            return None;
+        }
+        self.used += v.len() as u64;
         Some(v)
     }
     fn xml(&mut self, path: &str) -> Option<El> {
@@ -283,13 +323,12 @@ fn read_shape(e: &El) -> VShape {
 }
 
 fn find_shape<'a>(list: &'a [VShape], id: &str) -> Option<&'a VShape> {
-    for s in list {
+    let mut work: Vec<&VShape> = list.iter().collect();
+    while let Some(s) = work.pop() {
         if s.id == id {
             return Some(s);
         }
-        if let Some(f) = find_shape(&s.children, id) {
-            return Some(f);
-        }
+        work.extend(s.children.iter());
     }
     None
 }
@@ -354,7 +393,7 @@ impl<'a> Eff<'a> {
         None
     }
     fn num(&self, ctx: &Ctx, name: &str) -> Option<f32> {
-        self.cell(ctx, name).and_then(|v| v.trim().parse::<f32>().ok())
+        self.cell(ctx, name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(-1.0e4, 1.0e4))
     }
     /// First row of a single-row section (Character, Paragraph), with inheritance.
     fn row_cell(&self, ctx: &Ctx, section: &str, name: &str) -> Option<String> {
@@ -561,7 +600,7 @@ fn elliptical_arc(p0: P, end: P, ctrl: P, angle: f32, ratio: f32) -> Vec<P> {
 
 fn parse_fn_numbers(f: &str) -> Vec<f32> {
     let inner = f.split_once('(').map(|(_, r)| r.trim_end_matches(')')).unwrap_or("");
-    inner.split(',').filter_map(|t| t.trim().parse::<f32>().ok()).collect()
+    inner.split(',').filter_map(|t| t.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).take(100_000).collect()
 }
 
 struct RawPath {
@@ -588,7 +627,7 @@ fn geometry_paths(eff: &Eff, ctx: &Ctx, w: f32, h: f32) -> Vec<RawPath> {
             cur.clear();
         };
         for r in &sec.rows {
-            let g = |n: &str| r.cells.get(n).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            let g = |n: &str| r.cells.get(n).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(-1.0e4, 1.0e4)).unwrap_or(0.0);
             let last = cur.last().copied().unwrap_or([0.0, 0.0]);
             match r.t.as_str() {
                 "MoveTo" => {
@@ -782,7 +821,7 @@ fn build(s: &VShape, master_id: Option<&str>, ctx: &Ctx, media_rels: &HashMap<St
     };
     let mut child_texts = Vec::new();
     for c in &children {
-        flatten_child(c, mid, ctx, Aff::id(), &mut |pts: Vec<P>, closed, filled, stroked, fc, lc| {
+        flatten_child(c, mid, ctx, Aff::id(), &mut Walk::default(), &mut |pts: Vec<P>, closed, filled, stroked, fc, lc| {
             paths.push(CustomPath { points: pts.into_iter().map(norm).collect(), closed, filled, stroked, fill_color: fc, line_color: lc });
         }, &mut child_texts);
     }
@@ -810,8 +849,31 @@ fn build(s: &VShape, master_id: Option<&str>, ctx: &Ctx, media_rels: &HashMap<St
 
 type Sink<'a> = dyn FnMut(Vec<P>, bool, bool, bool, Option<Rgba>, Option<Rgba>) + 'a;
 
-fn flatten_child(c: &VShape, master_id: Option<&str>, ctx: &Ctx, parent: Aff, sink: &mut Sink, texts: &mut Vec<String>) {
+/// Group nesting deeper than this is ignored (also breaks self-referencing master loops).
+const MAX_GROUP_DEPTH: usize = 16;
+
+/// Guards for walking group children: depth, a node budget, and the chain of
+/// master shapes already being expanded (so self-referencing masters stop).
+#[derive(Default)]
+struct Walk {
+    depth: usize,
+    visited: usize,
+    chain: Vec<*const VShape>,
+}
+
+const MAX_SHAPES_PER_GROUP: usize = 20_000;
+
+fn flatten_child(c: &VShape, master_id: Option<&str>, ctx: &Ctx, parent: Aff, walk: &mut Walk, sink: &mut Sink, texts: &mut Vec<String>) {
+    walk.visited += 1;
+    if walk.depth > MAX_GROUP_DEPTH || walk.visited > MAX_SHAPES_PER_GROUP {
+        return;
+    }
     let m = master_for(ctx, master_id, c, None);
+    if let Some(mp) = m {
+        if walk.chain.contains(&(mp as *const VShape)) {
+            return;
+        }
+    }
     let eff = Eff { s: c, m };
     let xf = parent.mul(&shape_xform(&eff, ctx));
     let w = eff.num(ctx, "Width").unwrap_or(0.0);
@@ -826,8 +888,16 @@ fn flatten_child(c: &VShape, master_id: Option<&str>, ctx: &Ctx, parent: Aff, si
         texts.push(t);
     }
     let kids: Vec<VShape> = if !c.children.is_empty() { c.children.clone() } else { m.map(|m| m.children.clone()).unwrap_or_default() };
+    if let Some(mp) = m {
+        walk.chain.push(mp as *const VShape);
+    }
+    walk.depth += 1;
     for k in &kids {
-        flatten_child(k, master_id, ctx, xf, sink, texts);
+        flatten_child(k, master_id, ctx, xf, walk, sink, texts);
+    }
+    walk.depth -= 1;
+    if m.is_some() {
+        walk.chain.pop();
     }
 }
 
@@ -902,7 +972,9 @@ fn load_media(pkg: &mut Pkg, rels: &HashMap<String, (String, String)>, ctx: &mut
     for (ty, target) in rels.values() {
         if ty.ends_with("/image") && !ctx.media.contains_key(target) {
             if let Some(b) = pkg.bytes(target) {
-                ctx.media.insert(target.clone(), b);
+                if b.len() <= 32 << 20 {
+                    ctx.media.insert(target.clone(), b);
+                }
             }
         }
     }
@@ -976,6 +1048,7 @@ pub fn import_vsdx(bytes: Vec<u8>) -> Result<Document, String> {
         doc.props.subject = core.child("subject").map(|e| e.text()).unwrap_or_default();
         doc.props.keywords = core.child("keywords").map(|e| e.text()).unwrap_or_default();
     }
+    doc.sanitize();
     doc.fix_ids();
     Ok(doc)
 }

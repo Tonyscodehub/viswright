@@ -52,6 +52,10 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
+## Security
+
+Drawings, stencils and pictures are treated as untrusted input; see [SECURITY.md](SECURITY.md) for the limits applied and how to verify downloads with the published SHA-256 checksums.
+
 ## Compatibility notes
 
 - Binary `.vsd`/`.vss` files (Visio 2010 and earlier) are not supported; re-save them as `.vsdx`/`.vssx`.

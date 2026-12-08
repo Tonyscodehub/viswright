@@ -262,7 +262,7 @@ impl App {
         }
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        let img = decode_image_limited(&bytes, 4096)?.to_rgba8();
         let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
         let tex = ctx.load_texture(format!("img{}", s.id), ci, egui::TextureOptions::LINEAR);
         let id = tex.id();
@@ -870,7 +870,10 @@ impl App {
                     if let Some(id) = hit {
                         if mods.command {
                             if let Some(link) = self.pg().shape(id).map(|s| s.hyperlink.clone()).filter(|l| !l.is_empty()) {
-                                ctx.open_url(egui::OpenUrl::new_tab(link));
+                                match safe_link(&link) {
+                                    Some(url) => self.pending_link = Some(url),
+                                    None => self.set_status("Only web (http/https) and email links can be opened from a drawing"),
+                                }
                                 return;
                             }
                         }

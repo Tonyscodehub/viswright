@@ -20,7 +20,7 @@ impl Rgba {
     }
     pub fn from_hex(s: &str) -> Option<Rgba> {
         let s = s.trim().trim_start_matches('#');
-        if s.len() < 6 {
+        if s.len() < 6 || !s.is_char_boundary(6) || !s[..6].is_ascii() {
             return None;
         }
         let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -411,8 +411,52 @@ impl Document {
         if d.pages.is_empty() {
             d.pages.push(Page::new("Page-1"));
         }
+        d.sanitize();
         d.fix_ids();
         Ok(d)
+    }
+
+    /// Clamp every number that came from a file into a sane, finite range so
+    /// hostile or corrupt files cannot produce NaN/infinite geometry.
+    pub fn sanitize(&mut self) {
+        fn f(v: &mut f32, lo: f32, hi: f32, default: f32) {
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { default };
+        }
+        const BIG: f32 = 1.0e6;
+        for p in &mut self.pages {
+            f(&mut p.width, 10.0, BIG, A4_LANDSCAPE.0);
+            f(&mut p.height, 10.0, BIG, A4_LANDSCAPE.1);
+            if p.layers.is_empty() {
+                p.layers.push(Layer { id: 0, name: "Default".into(), visible: true, locked: false, print: true });
+            }
+            for s in &mut p.shapes {
+                f(&mut s.x, -BIG, BIG, 0.0);
+                f(&mut s.y, -BIG, BIG, 0.0);
+                f(&mut s.w, 0.0, BIG, 100.0);
+                f(&mut s.h, 0.0, BIG, 100.0);
+                f(&mut s.angle, -360.0, 360.0, 0.0);
+                f(&mut s.style.line_width, 0.0, 100.0, 1.0);
+                f(&mut s.style.rounding, 0.0, 1000.0, 0.0);
+                f(&mut s.text_style.size, 1.0, 500.0, 11.0);
+                if let Some(ps) = &mut s.paths {
+                    ps.retain(|cp| !cp.points.is_empty());
+                    for cp in ps.iter_mut() {
+                        for pt in cp.points.iter_mut() {
+                            f(&mut pt[0], -100.0, 100.0, 0.0);
+                            f(&mut pt[1], -100.0, 100.0, 0.0);
+                        }
+                    }
+                }
+                if let Some(c) = &mut s.connector {
+                    for e in [&mut c.start, &mut c.end] {
+                        f(&mut e.x, -BIG, BIG, 0.0);
+                        f(&mut e.y, -BIG, BIG, 0.0);
+                    }
+                    f(&mut c.bend, -BIG, BIG, 0.0);
+                    f(&mut c.arrow_size, 0.1, 10.0, 1.0);
+                }
+            }
+        }
     }
 }
 

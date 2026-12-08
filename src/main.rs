@@ -11,6 +11,7 @@ mod route;
 mod stencils;
 mod ui;
 mod vsdx;
+mod sectests;
 
 fn icon() -> egui::IconData {
     // A small generated icon: blue rounded square with three linked boxes.

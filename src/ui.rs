@@ -51,7 +51,7 @@ impl App {
             match ext.as_str() {
                 "vssx" | "vssm" => {
                     let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| crate::vsdx::import_stencil(b, &name)) {
+                    match read_limited(&p).and_then(|b| crate::vsdx::import_stencil(b, &name)) {
                         Ok(st) => {
                             self.set_status(format!("Imported {} shapes from {}", st.masters.len(), name));
                             self.user_stencils.retain(|s| s.name != st.name);
@@ -62,8 +62,8 @@ impl App {
                 }
                 "png" | "jpg" | "jpeg" | "gif" | "bmp" => {
                     // Reuse the insert path with a known file.
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
+                    if let Ok(bytes) = std::fs::read(&p).map(|b| if b.len() > 50 << 20 { Vec::new() } else { b }) {
+                        if let Some(img) = decode_image_limited(&bytes, 20_000) {
                             use base64::Engine;
                             let stored = if bytes.starts_with(&[0x89, b'P']) || bytes.starts_with(&[0xFF, 0xD8]) {
                                 bytes
@@ -1569,6 +1569,22 @@ impl App {
                 });
             });
             self.dlg.shortcuts &= open;
+        }
+        if let Some(url) = self.pending_link.clone() {
+            egui::Modal::new(egui::Id::unique("open_link")).show(ctx, |ui| {
+                ui.heading("Open link?");
+                ui.label("This drawing wants to open:");
+                ui.label(RichText::new(&url).monospace());
+                ui.horizontal(|ui| {
+                    if ui.button("Open").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                        self.pending_link = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pending_link = None;
+                    }
+                });
+            });
         }
         if self.dlg.confirm_close || self.dlg.confirm_new {
             let closing = self.dlg.confirm_close;
