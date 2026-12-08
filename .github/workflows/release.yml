@@ -3,9 +3,15 @@ name: Build and release
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*", "[0-9]*"]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach builds to (e.g. 0.1.0)"
+        required: false
 
 permissions:
   contents: write
@@ -80,8 +86,8 @@ jobs:
           name: macos
           path: dist/*
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
     needs: [windows, linux, macos]
     runs-on: ubuntu-latest
     steps:
@@ -91,5 +97,5 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
           files: dist/*
-          generate_release_notes: true
