@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Viswright
+GenericName=Diagram Editor
+Comment=Create flowcharts, org charts, network and UML diagrams; opens Visio .vsdx files
+Exec=viswright %f
+Icon=viswright
+Terminal=false
+Categories=Office;Graphics;VectorGraphics;
+MimeType=application/x-viswright;application/vnd.ms-visio.drawing.main+xml;application/vnd.visio;
+Keywords=diagram;flowchart;visio;vsdx;org chart;network;uml;
+StartupWMClass=viswright
